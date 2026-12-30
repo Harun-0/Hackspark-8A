@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import create_app
-from src.actions import compute_priority, validate_status
+from src.actions import compute_priority, validate_priority, validate_sentiment, validate_status
 from src.classify import build_classifier_pipeline
 from src.clean import clean_dataframe, clean_single_text, strip_wrappers
 from src.pipeline import ModelBundle
@@ -118,7 +118,7 @@ def test_clean_dataframe_dedups_and_drops_empty():
     assert len(cleaned) == 2
 
 
-def test_priority_scoring_and_status_validation():
+def test_priority_scoring_and_validators():
     high_score, high_band = compute_priority(
         frequency=12,
         types=["complaint"] * 12,
@@ -141,12 +141,18 @@ def test_priority_scoring_and_status_validation():
         status="resolved",
     )
     assert high_score > praise_score
-    assert high_band in ("high", "critical")
+    assert high_band == "high"
     assert praise_band == "low"
     assert resolved_score == 0.0 and resolved_band == "low"
     assert validate_status("IN_PROGRESS") == "in_progress"
+    assert validate_priority("critical") == "high"
+    assert validate_sentiment("Negative") == "negative"
     with pytest.raises(ValueError):
         validate_status("archived")
+    with pytest.raises(ValueError):
+        validate_priority("urgent")
+    with pytest.raises(ValueError):
+        validate_sentiment("angry")
 
 
 def test_api_end_to_end(tmp_path: Path):
@@ -158,6 +164,8 @@ def test_api_end_to_end(tmp_path: Path):
         patch("src.pipeline.PROCESSED_CSV_PATH", proc_path),
         patch("src.pipeline.ISSUES_CSV_PATH", iss_path),
         patch("main.get_issues_with_comments") as mock_get_issues,
+        patch("main.get_feedback_list") as mock_get_feedback,
+        patch("main.get_insights") as mock_get_insights,
         patch("main.get_stats") as mock_get_stats,
         patch("main.run_batch_pipeline") as mock_batch,
         patch("main.analyze_single_comment") as mock_single,
@@ -171,8 +179,14 @@ def test_api_end_to_end(tmp_path: Path):
         mock_single.side_effect = lambda text, bundle, department="General", date_time=None: pl.analyze_single_comment(
             text, bundle, department=department, date_time=date_time, processed_path=proc_path, issues_path=iss_path
         )
-        mock_get_issues.side_effect = lambda status=None, category=None, priority_level=None: pl.get_issues_with_comments(
-            status=status, category=category, priority_level=priority_level, processed_path=proc_path, issues_path=iss_path
+        mock_get_issues.side_effect = lambda status=None, category=None, priority_level=None, search=None: pl.get_issues_with_comments(
+            status=status, category=category, priority_level=priority_level, search=search, processed_path=proc_path, issues_path=iss_path
+        )
+        mock_get_feedback.side_effect = lambda **kw: pl.get_feedback_list(
+            **kw, processed_path=proc_path, issues_path=iss_path
+        )
+        mock_get_insights.side_effect = lambda top_actions=5: pl.get_insights(
+            top_actions=top_actions, processed_path=proc_path, issues_path=iss_path
         )
         mock_get_stats.side_effect = lambda: pl.get_stats(processed_path=proc_path, issues_path=iss_path)
         mock_patch.side_effect = lambda issue_id, new_status, lock=None: pl.update_issue_status(
@@ -183,12 +197,13 @@ def test_api_end_to_end(tmp_path: Path):
         with TestClient(app) as client:
             # 1. Upload valid CSV
             csv_data = (
-                "text,Department\n"
-                "Campus wifi is slow and missing,CSE\n"
-                "Wifi signal is broken on 8th floor,EEE\n"
-                "Library is noisy without charging ports,LAW\n"
-                "   ,CSE\n"
-                "Campus wifi is slow and missing,CSE\n"
+                "text,Department,Date_Time\n"
+                "Campus wifi is slow and missing,CSE,2026-12-28 10:00:00\n"
+                "Wifi signal is broken on 8th floor,EEE,2026-12-29 11:00:00\n"
+                "Library is noisy without charging ports,LAW,2026-12-30 12:00:00\n"
+                "Great teaching by faculty very satisfied,CSE,2026-12-30 13:00:00\n"
+                "   ,CSE,2026-12-30 14:00:00\n"
+                "Campus wifi is slow and missing,CSE,2026-12-28 10:00:00\n"
             )
             r = client.post(
                 "/upload",
@@ -196,56 +211,68 @@ def test_api_end_to_end(tmp_path: Path):
             )
             assert r.status_code == 200, r.text
             body = r.json()
-            assert body["raw_rows"] == 5
-            assert body["processed_rows"] == 3
+            assert body["raw_rows"] == 6
+            assert body["processed_rows"] == 4
             assert body["duplicates_or_empty_removed"] == 2
-            assert body["issues_created"] == 2
+            assert body["issues_created"] == 3
 
-            # 2. Upload missing 'text' column -> 400
-            bad = client.post(
-                "/upload",
-                files={"file": ("bad.csv", b"comment\nhello world\n", "text/csv")},
-            )
-            assert bad.status_code == 400
+            # 2. Upload validation errors
+            assert client.post("/upload", files={"file": ("bad.csv", b"comment\nhi\n", "text/csv")}).status_code == 400
+            assert client.post("/upload", files={"file": ("notes.txt", b"hi", "text/plain")}).status_code == 400
 
-            # 3. Upload non-csv -> 400
-            bad_ext = client.post(
-                "/upload",
-                files={"file": ("notes.txt", b"hello", "text/plain")},
-            )
-            assert bad_ext.status_code == 400
-
-            # 4. GET /issues sorted descending by priority
+            # 3. GET /issues sorted & searchable
             r_iss = client.get("/issues")
             assert r_iss.status_code == 200
             issues = r_iss.json()["issues"]
-            assert len(issues) == 2
+            assert len(issues) == 3
             assert issues[0]["priority_score"] >= issues[1]["priority_score"]
-            assert len(issues[0]["comments"]) >= 1
+            assert issues[0]["priority_level"] in ("high", "medium", "low")
+            assert issues[0]["action_title"]
+            assert client.get("/issues?search=wifi").json()["total"] == 1
             first_id = issues[0]["issue_id"]
+
+            # 4. GET /feedback filters + search + formatted date
+            r_fb = client.get("/feedback")
+            assert r_fb.status_code == 200
+            assert r_fb.json()["total"] == 4
+            assert r_fb.json()["items"][0]["date_display"].endswith("2026")
+            assert client.get("/feedback?sentiment=positive").json()["total"] == 1
+            assert client.get("/feedback?sentiment=negative&search=wifi").json()["total"] == 2
+            assert client.get("/feedback?sentiment=bad").status_code == 400
+            assert client.get("/feedback?priority=bad").status_code == 400
 
             # 5. POST /analyze matches existing wifi issue
             r_one = client.post("/analyze", json={"text": "Internet wifi is very slow today", "department": "CSE"})
             assert r_one.status_code == 200
             assert r_one.json()["matched_existing_issue"] is True
+            assert r_one.json()["priority_level"] in ("high", "medium", "low")
+            assert r_one.json()["action_title"]
 
-            # 6. GET /stats
+            # 6. GET /stats includes dashboard fields
             r_stats = client.get("/stats")
             assert r_stats.status_code == 200
             st = r_stats.json()
-            assert st["total_comments"] == 4
-            assert st["total_issues"] == 2
-            assert st["by_status"]["open"] == 2
+            assert st["total_comments"] == 5
+            assert st["total_issues"] == 3
+            assert set(st["by_priority"].keys()) == {"high", "medium", "low"}
+            assert set(st["sentiment_percentages"].keys()) == {"positive", "neutral", "negative"}
+            assert len(st["sentiment_breakdown"]) == 3
+            assert st["negative_feedback_count"] == st["by_sentiment"]["negative"]
 
-            # 7. PATCH /issues/{id} valid & invalid & 404 (and title preserved)
+            # 7. GET /insights returns AI Insights + Priority Center summary
+            r_ins = client.get("/insights?top_actions=3")
+            assert r_ins.status_code == 200
+            ins = r_ins.json()
+            assert ins["feedback_analysed"] == 5
+            assert len(ins["common_issues"]) >= 1
+            assert len(ins["recommended_actions"]) == 3
+            assert ins["recommended_actions"][0]["rank"] == 1
+
+            # 8. PATCH /issues/{id} preserves title and validates status
             orig_title = issues[0]["title"]
             r_up = client.patch(f"/issues/{first_id}", json={"status": "in_progress"})
             assert r_up.status_code == 200
             assert r_up.json()["status"] == "in_progress"
             assert r_up.json()["title"] == orig_title
-
-            r_bad_status = client.patch(f"/issues/{first_id}", json={"status": "closed"})
-            assert r_bad_status.status_code == 422
-
-            r_404 = client.patch("/issues/ISS-999", json={"status": "resolved"})
-            assert r_404.status_code == 404
+            assert client.patch(f"/issues/{first_id}", json={"status": "closed"}).status_code == 422
+            assert client.patch("/issues/ISS-999", json={"status": "resolved"}).status_code == 404

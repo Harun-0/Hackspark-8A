@@ -13,6 +13,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from schemas import (
     AnalyzeRequest,
     AnalyzeResponse,
+    FeedbackListResponse,
+    HealthResponse,
+    InsightsResponse,
     IssuesResponse,
     StatsResponse,
     StatusUpdateRequest,
@@ -22,6 +25,8 @@ from schemas import (
 from src.pipeline import (
     ModelBundle,
     analyze_single_comment,
+    get_feedback_list,
+    get_insights,
     get_issues_with_comments,
     get_stats,
     load_models,
@@ -42,9 +47,12 @@ def create_app(bundle_override: ModelBundle | None = None) -> FastAPI:
         yield
 
     app = FastAPI(
-        title="Student Feedback Analyzer API",
-        description="Classifies student feedback, detects sentiment, groups similar issues, ranks priority, and recommends actions.",
-        version="1.0.0",
+        title="FeedbackAI Student Feedback Analyzer API",
+        description=(
+            "Classifies student feedback, detects sentiment, groups similar issues, "
+            "ranks priority (high/medium/low), and recommends administrative actions."
+        ),
+        version="1.1.0",
         lifespan=lifespan,
     )
 
@@ -56,9 +64,14 @@ def create_app(bundle_override: ModelBundle | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    @app.get("/health", response_model=HealthResponse)
+    def health():
+        st = get_stats()
+        return HealthResponse(
+            status="ok",
+            total_comments=st["total_comments"],
+            total_issues=st["total_issues"],
+        )
 
     @app.post("/analyze", response_model=AnalyzeResponse)
     def analyze(payload: AnalyzeRequest):
@@ -91,22 +104,15 @@ def create_app(bundle_override: ModelBundle | None = None) -> FastAPI:
             text_stream = io.StringIO(raw_bytes.decode("utf-8-sig"))
             df = pd.read_csv(text_stream)
         except UnicodeDecodeError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="CSV file must be UTF-8 encoded.",
-            ) from exc
+            raise HTTPException(status_code=400, detail="CSV file must be UTF-8 encoded.") from exc
         except Exception as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Could not parse CSV file: {exc}",
-            ) from exc
+            raise HTTPException(status_code=400, detail=f"Could not parse CSV file: {exc}") from exc
 
         if "text" not in df.columns:
             raise HTTPException(
                 status_code=400,
                 detail=f"CSV must contain a 'text' column. Found columns: {list(df.columns)}",
             )
-
         if len(df) == 0:
             raise HTTPException(status_code=400, detail="Uploaded CSV contains no data rows.")
 
@@ -131,17 +137,46 @@ def create_app(bundle_override: ModelBundle | None = None) -> FastAPI:
             message=f"Processed {summary['processed_rows']} unique comments into {summary['issues_created']} issues.",
         )
 
+    @app.get("/feedback", response_model=FeedbackListResponse)
+    def list_feedback(
+        sentiment: Optional[str] = Query(default=None, description="Filter by positive, neutral, or negative."),
+        priority: Optional[str] = Query(default=None, description="Filter by high, medium, or low."),
+        category: Optional[str] = Query(default=None, description="Filter by category name."),
+        type: Optional[str] = Query(default=None, description="Filter by complaint, suggestion, or praise."),
+        status: Optional[str] = Query(default=None, description="Filter by open, in_progress, or resolved."),
+        search: Optional[str] = Query(default=None, description="Search feedback ID, text, category, or department."),
+        sort: str = Query(default="date_desc", description="Sort order: date_desc, date_asc, or priority_desc."),
+        limit: int = Query(default=500, ge=1, le=2000),
+        offset: int = Query(default=0, ge=0),
+    ):
+        try:
+            return get_feedback_list(
+                sentiment=sentiment,
+                priority=priority,
+                category=category,
+                type_filter=type,
+                status=status,
+                search=search,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/issues", response_model=IssuesResponse)
     def list_issues(
         status: Optional[str] = Query(default=None, description="Filter by open, in_progress, or resolved."),
         category: Optional[str] = Query(default=None, description="Filter by exact category name."),
-        priority_level: Optional[str] = Query(default=None, description="Filter by critical, high, medium, or low."),
+        priority_level: Optional[str] = Query(default=None, description="Filter by high, medium, or low."),
+        search: Optional[str] = Query(default=None, description="Search issue ID, title, category, owner, or comments."),
     ):
         try:
             issues = get_issues_with_comments(
                 status=status,
                 category=category,
                 priority_level=priority_level,
+                search=search,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -150,6 +185,12 @@ def create_app(bundle_override: ModelBundle | None = None) -> FastAPI:
     @app.get("/stats", response_model=StatsResponse)
     def stats():
         return get_stats()
+
+    @app.get("/insights", response_model=InsightsResponse)
+    def insights(
+        top_actions: int = Query(default=5, ge=1, le=20, description="Number of recommended actions to return."),
+    ):
+        return get_insights(top_actions=top_actions)
 
     @app.patch("/issues/{issue_id}", response_model=StatusUpdateResponse)
     def patch_issue_status(issue_id: str, payload: StatusUpdateRequest):
@@ -172,6 +213,7 @@ def create_app(bundle_override: ModelBundle | None = None) -> FastAPI:
             priority_score=float(updated["priority_score"]),
             priority_level=str(updated["priority_level"]),
             owner=str(updated["owner"]),
+            action_title=str(updated["action_title"]),
             suggested_action=str(updated["suggested_action"]),
         )
 

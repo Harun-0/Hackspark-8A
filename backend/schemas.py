@@ -7,6 +7,13 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 StatusType = Literal["open", "in_progress", "resolved"]
+PriorityType = Literal["high", "medium", "low"]
+
+
+class HealthResponse(BaseModel):
+    status: str
+    total_comments: int = 0
+    total_issues: int = 0
 
 
 class AnalyzeRequest(BaseModel):
@@ -29,6 +36,7 @@ class AnalyzeResponse(BaseModel):
     clean_text: str
     department: str
     date_time: str
+    date_display: str
     type: str
     type_confidence: float
     category: str
@@ -39,8 +47,9 @@ class AnalyzeResponse(BaseModel):
     matched_existing_issue: bool
     similarity_score: float
     priority_score: float
-    priority_level: str
+    priority_level: PriorityType
     owner: str
+    action_title: str
     suggested_action: str
     status: StatusType
 
@@ -61,6 +70,7 @@ class SourceComment(BaseModel):
     clean_text: str
     department: str
     date_time: str
+    date_display: str
     type: str
     category: str
     sentiment: str
@@ -76,8 +86,9 @@ class IssueItem(BaseModel):
     frequency: int
     age_days: float
     priority_score: float
-    priority_level: str
+    priority_level: PriorityType
     owner: str
+    action_title: str
     suggested_action: str
     status: StatusType
     departments: list[str]
@@ -91,13 +102,78 @@ class IssuesResponse(BaseModel):
     issues: list[IssueItem]
 
 
+class FeedbackItem(BaseModel):
+    feedback_id: str
+    text: str
+    clean_text: str
+    category: str
+    type: str
+    sentiment: str
+    sentiment_score: float
+    priority: PriorityType
+    priority_score: float
+    department: str
+    date_time: str
+    date_display: str
+    issue_id: str
+    status: StatusType
+
+
+class FeedbackListResponse(BaseModel):
+    total: int
+    items: list[FeedbackItem]
+
+
+class SentimentBreakdownItem(BaseModel):
+    sentiment: str
+    count: int
+    percentage: float
+    interpretation: str
+
+
 class StatsResponse(BaseModel):
     total_comments: int
     total_issues: int
+    high_priority_count: int
+    negative_feedback_count: int
     by_type: dict[str, int]
     by_category: dict[str, int]
     by_sentiment: dict[str, int]
     by_status: dict[str, int]
+    by_priority: dict[str, int]
+    feedback_by_priority: dict[str, int]
+    sentiment_percentages: dict[str, float]
+    sentiment_breakdown: list[SentimentBreakdownItem]
+
+
+class CommonIssueItem(BaseModel):
+    category: str
+    count: int
+    percentage: float
+
+
+class RecommendedActionItem(BaseModel):
+    rank: int
+    issue_id: str
+    category: str
+    title: str
+    description: str
+    owner: str
+    priority: PriorityType
+    priority_score: float
+    affected_comments: int
+    status: StatusType
+
+
+class InsightsResponse(BaseModel):
+    feedback_analysed: int
+    negative_feedback: int
+    high_priority_issues: int
+    high_priority_feedback: int
+    priority_summary: dict[str, int]
+    complaints_by_priority: dict[str, int]
+    common_issues: list[CommonIssueItem]
+    recommended_actions: list[RecommendedActionItem]
 
 
 class StatusUpdateRequest(BaseModel):
@@ -110,6 +186,7 @@ class StatusUpdateResponse(BaseModel):
     category: str
     status: StatusType
     priority_score: float
-    priority_level: str
+    priority_level: PriorityType
     owner: str
+    action_title: str
     suggested_action: str

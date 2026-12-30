@@ -21,10 +21,19 @@ CATEGORIES = [
 
 VALID_TYPES = ("complaint", "suggestion", "praise")
 VALID_STATUSES = ("open", "in_progress", "resolved")
+VALID_PRIORITIES = ("high", "medium", "low")
+VALID_SENTIMENTS = ("positive", "neutral", "negative")
+
+SENTIMENT_INTERPRETATIONS: dict[str, str] = {
+    "positive": "Students have shared appreciation and satisfaction.",
+    "negative": "Students have reported issues requiring attention.",
+    "neutral": "Feedback contains neutral observations or suggestions.",
+}
 
 CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     "Academics & Faculty": {
         "owner": "Dean of Academics & Department Heads",
+        "action_title": "Review teaching & course delivery",
         "action": (
             "Review course delivery, faculty availability, and class scheduling with the "
             "concerned department; gather follow-up student checks within 2 weeks."
@@ -32,6 +41,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "Examinations & Grading": {
         "owner": "Controller of Examinations",
+        "action_title": "Standardize exam & grading fairness",
         "action": (
             "Audit quiz/exam difficulty parity, rubric transparency, and result publication "
             "workflows; share clear evaluation guidelines before the next assessment."
@@ -39,6 +49,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "IT & Wi-Fi": {
         "owner": "IT Services & Network Team",
+        "action_title": "Improve campus Wi-Fi",
         "action": (
             "Run floor-by-floor Wi-Fi signal diagnostics, verify router/access-point uptime, "
             "and stabilize portal/server capacity during peak exam and result windows."
@@ -46,6 +57,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "Infrastructure & Facilities": {
         "owner": "Campus Facilities & Maintenance Office",
+        "action_title": "Upgrade classroom equipment",
         "action": (
             "Dispatch maintenance inspection for lighting, AC, electrical safety, lab gear, "
             "and washrooms; publish repair ETA and prioritize safety hazards immediately."
@@ -53,6 +65,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "Library": {
         "owner": "Chief Librarian",
+        "action_title": "Enhance library study environment",
         "action": (
             "Enforce quiet-zone guidelines, inspect seating/charging port availability, and "
             "review book stock and reading-room hours against student demand."
@@ -60,6 +73,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "Administration & Fees": {
         "owner": "Registrar & Accounts Office",
+        "action_title": "Streamline fee & office workflows",
         "action": (
             "Streamline certificate issuance and online payment verification to eliminate "
             "repeat office visits; review student fee policies and turnaround SLAs."
@@ -67,6 +81,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "Transport": {
         "owner": "Transport & Fleet Coordinator",
+        "action_title": "Optimize campus bus routing",
         "action": (
             "Review bus routes, peak-hour capacity, and timetable alignment; publish updated "
             "pickup schedules and track delay reports weekly."
@@ -74,6 +89,7 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "Campus Life & Welfare": {
         "owner": "Student Affairs & Welfare Office",
+        "action_title": "Improve student welfare & breaks",
         "action": (
             "Address student well-being, prayer/lunch schedule breaks, canteen/privacy needs, "
             "and project-group support through a joint student-council review."
@@ -83,22 +99,21 @@ CATEGORY_TEMPLATES: dict[str, dict[str, str]] = {
 
 DEFAULT_TEMPLATE = {
     "owner": "Student Affairs Office",
+    "action_title": "Review student feedback cluster",
     "action": "Review the student feedback cluster, assign a department owner, and post a status update.",
 }
 
 
 def get_template(category: str) -> dict[str, str]:
-    """Return owner and suggested action template for a category."""
+    """Return owner, short action title, and suggested action description for a category."""
     return CATEGORY_TEMPLATES.get(category, DEFAULT_TEMPLATE)
 
 
 def priority_band(score: float) -> str:
-    """Convert a 0-100 priority score into a readable priority level."""
-    if score >= 75:
-        return "critical"
-    if score >= 55:
+    """Convert a 0-100 priority score into the 3 UI priority buckets: high / medium / low."""
+    if score >= 65:
         return "high"
-    if score >= 35:
+    if score >= 40:
         return "medium"
     return "low"
 
@@ -120,7 +135,6 @@ def compute_age_days(timestamps: Iterable[str], reference_time: datetime | None 
     if not parsed_dates:
         return 0.0
 
-    # Clamp negative future dates (e.g., synthetic future timestamps) to 0 days
     earliest = min(parsed_dates)
     age_days = (ref - earliest).total_seconds() / 86400.0
     return max(0.0, round(age_days, 1))
@@ -150,7 +164,7 @@ def compute_priority(
     n_type = max(1, len(type_list))
     n_sent = max(1, len(sent_list))
 
-    # 1. Frequency component (0-40): 1->10.5, 5->27.2, 10->36.3, 15+->40
+    # 1. Frequency component (0-40)
     freq_score = min(40.0, 40.0 * (math.log1p(freq) / math.log1p(15)))
 
     # 2. Severity component (0-40)
@@ -164,7 +178,7 @@ def compute_priority(
     age_clamped = max(0.0, min(90.0, float(age_days)))
     age_score = 20.0 * (age_clamped / 90.0)
 
-    # Pure praise issues should stay low priority even if old/frequent
+    # Pure praise issues stay low priority even if old/frequent
     if all(t == "praise" for t in type_list) and all(s == "positive" for s in sent_list):
         total = min(20.0, round(0.35 * freq_score + severity_score, 2))
     else:
@@ -178,4 +192,26 @@ def validate_status(status: str) -> str:
     s = str(status).strip().lower()
     if s not in VALID_STATUSES:
         raise ValueError(f"Invalid status '{status}'. Must be one of: {', '.join(VALID_STATUSES)}")
+    return s
+
+
+def validate_priority(priority: str) -> str:
+    """Validate and normalize priority filter value (high / medium / low)."""
+    p = str(priority).strip().lower()
+    if p == "critical":
+        p = "high"
+    if p not in VALID_PRIORITIES:
+        raise ValueError(
+            f"Invalid priority '{priority}'. Must be one of: {', '.join(VALID_PRIORITIES)}"
+        )
+    return p
+
+
+def validate_sentiment(sentiment: str) -> str:
+    """Validate and normalize sentiment filter value."""
+    s = str(sentiment).strip().lower()
+    if s not in VALID_SENTIMENTS:
+        raise ValueError(
+            f"Invalid sentiment '{sentiment}'. Must be one of: {', '.join(VALID_SENTIMENTS)}"
+        )
     return s

@@ -15,9 +15,14 @@ import pandas as pd
 from sklearn.pipeline import Pipeline
 
 from src.actions import (
+    SENTIMENT_INTERPRETATIONS,
+    VALID_PRIORITIES,
+    VALID_SENTIMENTS,
     compute_age_days,
     compute_priority,
     get_template,
+    validate_priority,
+    validate_sentiment,
     validate_status,
 )
 from src.classify import (
@@ -54,6 +59,7 @@ PROCESSED_COLUMNS = [
     "priority_score",
     "priority_level",
     "owner",
+    "action_title",
     "suggested_action",
 ]
 
@@ -68,6 +74,7 @@ ISSUES_COLUMNS = [
     "priority_score",
     "priority_level",
     "owner",
+    "action_title",
     "suggested_action",
     "status",
     "departments",
@@ -117,6 +124,16 @@ def _dominant_value(values: list[str], default: str) -> str:
     return counts.most_common(1)[0][0]
 
 
+def _format_date_display(value: Any) -> str:
+    """Format timestamp as e.g. '30 Dec 2026' for dashboard tables."""
+    if not value or str(value).lower() == "nan":
+        return ""
+    dt = pd.to_datetime(value, errors="coerce")
+    if pd.isna(dt):
+        return str(value)
+    return dt.strftime("%d %b %Y")
+
+
 def _build_issues_from_processed(
     df: pd.DataFrame,
     embeddings: np.ndarray | None = None,
@@ -152,6 +169,7 @@ def _build_issues_from_processed(
             title = pick_representative_title(core_texts, sub_emb)
         else:
             title = titles.get(str(issue_id)) or pick_representative_title(core_texts, None)
+
         category = _dominant_value(grp["category"].astype(str).tolist(), "Campus Life & Welfare")
         types = grp["type"].astype(str).tolist()
         sentiments = grp["sentiment"].astype(str).tolist()
@@ -188,6 +206,7 @@ def _build_issues_from_processed(
                 "priority_score": priority_score,
                 "priority_level": priority_level,
                 "owner": template["owner"],
+                "action_title": template["action_title"],
                 "suggested_action": template["action"],
                 "status": status,
                 "departments": ", ".join(depts),
@@ -216,6 +235,7 @@ def _sync_issue_fields_to_comments(processed_df: pd.DataFrame, issues_df: pd.Dat
     out["priority_score"] = out["issue_id"].map(lambda i: issue_map[i]["priority_score"])
     out["priority_level"] = out["issue_id"].map(lambda i: issue_map[i]["priority_level"])
     out["owner"] = out["issue_id"].map(lambda i: issue_map[i]["owner"])
+    out["action_title"] = out["issue_id"].map(lambda i: issue_map[i]["action_title"])
     out["suggested_action"] = out["issue_id"].map(lambda i: issue_map[i]["suggested_action"])
     return out[PROCESSED_COLUMNS]
 
@@ -242,6 +262,10 @@ def load_stored_data(
         for col in PROCESSED_COLUMNS:
             if col not in processed_df.columns:
                 processed_df[col] = ""
+        # Normalize any legacy 'critical' values to 'high'
+        processed_df["priority_level"] = (
+            processed_df["priority_level"].fillna("low").astype(str).str.lower().replace("critical", "high")
+        )
     else:
         processed_df = pd.DataFrame(columns=PROCESSED_COLUMNS)
 
@@ -250,12 +274,52 @@ def load_stored_data(
         for col in ISSUES_COLUMNS:
             if col not in issues_df.columns:
                 issues_df[col] = ""
+        issues_df["priority_level"] = (
+            issues_df["priority_level"].fillna("low").astype(str).str.lower().replace("critical", "high")
+        )
+        # Backfill action_title for older CSVs
+        if (issues_df["action_title"].fillna("").astype(str).str.strip() == "").any():
+            issues_df["action_title"] = issues_df.apply(
+                lambda r: str(r["action_title"]).strip()
+                if str(r["action_title"]).strip() and str(r["action_title"]).lower() != "nan"
+                else get_template(str(r.get("category", "")))["action_title"],
+                axis=1,
+            )
     elif not processed_df.empty:
         issues_df, _ = _build_issues_from_processed(processed_df)
     else:
         issues_df = pd.DataFrame(columns=ISSUES_COLUMNS)
 
     return processed_df, issues_df
+
+
+def recompute_stored_priorities(
+    processed_path: Path = PROCESSED_CSV_PATH,
+    issues_path: Path = ISSUES_CSV_PATH,
+) -> tuple[int, int]:
+    """Recompute priority bands & action titles on existing CSV storage without re-running models."""
+    processed_df, issues_df = load_stored_data(processed_path, issues_path)
+    if processed_df.empty:
+        return 0, 0
+    existing_statuses = (
+        dict(zip(issues_df["issue_id"].astype(str), issues_df["status"].astype(str)))
+        if not issues_df.empty
+        else {}
+    )
+    existing_titles = (
+        dict(zip(issues_df["issue_id"].astype(str), issues_df["title"].astype(str)))
+        if not issues_df.empty
+        else {}
+    )
+    updated_issues, _ = _build_issues_from_processed(
+        processed_df,
+        embeddings=None,
+        existing_statuses=existing_statuses,
+        existing_titles=existing_titles,
+    )
+    updated_processed = _sync_issue_fields_to_comments(processed_df, updated_issues)
+    _save_csvs(updated_processed, updated_issues, processed_path, issues_path)
+    return int(len(updated_processed)), int(len(updated_issues))
 
 
 def _ensure_centroids(bundle: ModelBundle, processed_df: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -287,10 +351,7 @@ def run_batch_pipeline(
     processed_path: Path = PROCESSED_CSV_PATH,
     issues_path: Path = ISSUES_CSV_PATH,
 ) -> dict[str, Any]:
-    """
-    Run the full pipeline on a batch DataFrame:
-      clean -> classify -> sentiment -> group -> actions -> save CSVs.
-    """
+    """Run clean -> classify -> sentiment -> group -> actions -> save CSVs."""
     t0 = time.perf_counter()
     raw_count = int(len(raw_df))
 
@@ -313,33 +374,21 @@ def run_batch_pipeline(
         }
 
     core_texts = cleaned_df["core_text"].astype(str).tolist()
-
-    # Step 2: Classify type & category
-    cls_results = predict_batch(
-        core_texts,
-        bundle.type_model,
-        bundle.category_model,
-        already_core=True,
-    )
-
-    # Step 3: Batched sentiment analysis
-    sent_results = bundle.sentiment_analyzer.predict_batch(
-        core_texts, batch_size=sentiment_batch_size
-    )
-
-    # Step 4: Embed & cluster similar issues
+    cls_results = predict_batch(core_texts, bundle.type_model, bundle.category_model, already_core=True)
+    sent_results = bundle.sentiment_analyzer.predict_batch(core_texts, batch_size=sentiment_batch_size)
     cluster_labels, embeddings = bundle.grouper.group_texts(
         core_texts,
         distance_threshold=distance_threshold,
         batch_size=embedding_batch_size,
     )
 
-    # Assign stable human-readable issue IDs ordered by cluster size (largest first)
     label_counts = Counter(int(lbl) for lbl in cluster_labels)
     ordered_labels = [lbl for lbl, _ in label_counts.most_common()]
     label_to_issue_id = {lbl: f"ISS-{idx + 1:03d}" for idx, lbl in enumerate(ordered_labels)}
 
-    processed_df = cleaned_df[["Feedback_ID", "text", "clean_text", "core_text", "norm_key", "Date_Time", "Department"]].copy()
+    processed_df = cleaned_df[
+        ["Feedback_ID", "text", "clean_text", "core_text", "norm_key", "Date_Time", "Department"]
+    ].copy()
     processed_df["type"] = [r["type"] for r in cls_results]
     processed_df["type_confidence"] = [r["type_confidence"] for r in cls_results]
     processed_df["category"] = [r["category"] for r in cls_results]
@@ -352,25 +401,23 @@ def run_batch_pipeline(
     processed_df["priority_score"] = 0.0
     processed_df["priority_level"] = "low"
     processed_df["owner"] = ""
+    processed_df["action_title"] = ""
     processed_df["suggested_action"] = ""
     processed_df = processed_df.reset_index(drop=True)
 
-    # Step 5: Priority, owner & action recommendations
     issues_df, centroids = _build_issues_from_processed(processed_df, embeddings=embeddings)
     processed_df = _sync_issue_fields_to_comments(processed_df, issues_df)
 
-    # Step 6: Save CSV storage
     with bundle.lock:
         bundle.issue_centroids = centroids
         _save_csvs(processed_df, issues_df, processed_path, issues_path)
 
-    elapsed = round(time.perf_counter() - t0, 3)
     return {
         "raw_rows": raw_count,
         "processed_rows": cleaned_count,
         "duplicates_or_empty_removed": dropped_total,
         "issues_created": int(len(issues_df)),
-        "processing_seconds": elapsed,
+        "processing_seconds": round(time.perf_counter() - t0, 3),
     }
 
 
@@ -423,7 +470,6 @@ def analyze_single_comment(
             issue_id = best_issue_id
             matched_existing = True
         else:
-            # Allocate next sequential ISS-XXX id
             existing_nums = []
             for iid in issues_df["issue_id"].astype(str).tolist() if not issues_df.empty else []:
                 if iid.startswith("ISS-") and iid[4:].isdigit():
@@ -432,7 +478,6 @@ def analyze_single_comment(
             issue_id = f"ISS-{next_num:03d}"
             matched_existing = False
 
-        # Generate next Feedback_ID
         next_fb = len(processed_df) + 1
         feedback_id = f"FB{next_fb:04d}"
 
@@ -456,6 +501,7 @@ def analyze_single_comment(
             "priority_score": 0.0,
             "priority_level": "low",
             "owner": "",
+            "action_title": "",
             "suggested_action": "",
         }
 
@@ -464,7 +510,6 @@ def analyze_single_comment(
             ignore_index=True,
         )
 
-        # Preserve statuses and representative titles of all existing issues
         existing_statuses = (
             dict(zip(issues_df["issue_id"].astype(str), issues_df["status"].astype(str)))
             if not issues_df.empty
@@ -477,7 +522,6 @@ def analyze_single_comment(
         )
         existing_statuses.setdefault(issue_id, "open")
 
-        # Update centroid for the matched/new issue
         if matched_existing and issue_id in centroids:
             old_count = int((processed_df["issue_id"] == issue_id).sum()) if not processed_df.empty else 0
             new_c = (centroids[issue_id] * old_count + emb) / (old_count + 1)
@@ -506,6 +550,7 @@ def analyze_single_comment(
         "clean_text": cleaned["clean_text"],
         "department": dept,
         "date_time": ts,
+        "date_display": _format_date_display(ts),
         "type": cls_res["type"],
         "type_confidence": cls_res["type_confidence"],
         "category": cls_res["category"],
@@ -518,6 +563,7 @@ def analyze_single_comment(
         "priority_score": float(issue_record["priority_score"]),
         "priority_level": str(issue_record["priority_level"]),
         "owner": str(issue_record["owner"]),
+        "action_title": str(issue_record["action_title"]),
         "suggested_action": str(issue_record["suggested_action"]),
         "status": str(issue_record["status"]),
     }
@@ -527,6 +573,7 @@ def get_issues_with_comments(
     status: str | None = None,
     category: str | None = None,
     priority_level: str | None = None,
+    search: str | None = None,
     processed_path: Path = PROCESSED_CSV_PATH,
     issues_path: Path = ISSUES_CSV_PATH,
 ) -> list[dict[str, Any]]:
@@ -542,9 +589,8 @@ def get_issues_with_comments(
     if category:
         filtered = filtered[filtered["category"].astype(str).str.lower() == category.strip().lower()]
     if priority_level:
-        filtered = filtered[
-            filtered["priority_level"].astype(str).str.lower() == priority_level.strip().lower()
-        ]
+        valid_p = validate_priority(priority_level)
+        filtered = filtered[filtered["priority_level"].astype(str).str.lower() == valid_p]
 
     filtered["priority_score"] = pd.to_numeric(filtered["priority_score"], errors="coerce").fillna(0.0)
     filtered["frequency"] = pd.to_numeric(filtered["frequency"], errors="coerce").fillna(0).astype(int)
@@ -564,6 +610,7 @@ def get_issues_with_comments(
                     "clean_text": str(row.get("clean_text", "")),
                     "department": str(row.get("Department", "General")),
                     "date_time": str(row.get("Date_Time", "")),
+                    "date_display": _format_date_display(row.get("Date_Time", "")),
                     "type": str(row.get("type", "")),
                     "category": str(row.get("category", "")),
                     "sentiment": str(row.get("sentiment", "")),
@@ -572,9 +619,25 @@ def get_issues_with_comments(
                 for row in grp.to_dict(orient="records")
             ]
 
+    q = (search or "").strip().lower()
     output: list[dict[str, Any]] = []
     for row in filtered.to_dict(orient="records"):
         iid = str(row["issue_id"])
+        comments = comments_by_issue.get(iid, [])
+        if q:
+            haystack = " ".join(
+                [
+                    iid,
+                    str(row.get("title", "")),
+                    str(row.get("category", "")),
+                    str(row.get("owner", "")),
+                    str(row.get("action_title", "")),
+                    " ".join(c["text"] for c in comments),
+                ]
+            ).lower()
+            if q not in haystack:
+                continue
+
         output.append(
             {
                 "issue_id": iid,
@@ -587,22 +650,105 @@ def get_issues_with_comments(
                 "priority_score": float(row.get("priority_score", 0.0)),
                 "priority_level": str(row.get("priority_level", "low")),
                 "owner": str(row.get("owner", "")),
+                "action_title": str(
+                    row.get("action_title") or get_template(str(row.get("category", "")))["action_title"]
+                ),
                 "suggested_action": str(row.get("suggested_action", "")),
                 "status": str(row.get("status", "open")),
                 "departments": [d.strip() for d in str(row.get("departments", "")).split(",") if d.strip()],
                 "earliest_date": str(row.get("earliest_date", "")),
                 "latest_date": str(row.get("latest_date", "")),
-                "comments": comments_by_issue.get(iid, []),
+                "comments": comments,
             }
         )
     return output
+
+
+def get_feedback_list(
+    sentiment: str | None = None,
+    priority: str | None = None,
+    category: str | None = None,
+    type_filter: str | None = None,
+    status: str | None = None,
+    search: str | None = None,
+    sort: str = "date_desc",
+    limit: int = 500,
+    offset: int = 0,
+    processed_path: Path = PROCESSED_CSV_PATH,
+    issues_path: Path = ISSUES_CSV_PATH,
+) -> dict[str, Any]:
+    """Return a filterable, searchable flat list of feedback rows for the All Feedback & Priority Center tables."""
+    processed_df, _ = load_stored_data(processed_path, issues_path)
+    if processed_df.empty:
+        return {"total": 0, "items": []}
+
+    df = processed_df.copy()
+    if sentiment:
+        valid_s = validate_sentiment(sentiment)
+        df = df[df["sentiment"].astype(str).str.lower() == valid_s]
+    if priority:
+        valid_p = validate_priority(priority)
+        df = df[df["priority_level"].astype(str).str.lower() == valid_p]
+    if category:
+        df = df[df["category"].astype(str).str.lower() == category.strip().lower()]
+    if type_filter:
+        df = df[df["type"].astype(str).str.lower() == type_filter.strip().lower()]
+    if status:
+        valid_st = validate_status(status)
+        df = df[df["status"].astype(str).str.lower() == valid_st]
+
+    if search and search.strip():
+        q = search.strip().lower()
+        mask = (
+            df["Feedback_ID"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+            | df["text"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+            | df["clean_text"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+            | df["category"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+            | df["Department"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+            | df["issue_id"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+        )
+        df = df[mask]
+
+    df["_dt"] = pd.to_datetime(df["Date_Time"], errors="coerce")
+    df["priority_score"] = pd.to_numeric(df["priority_score"], errors="coerce").fillna(0.0)
+    if sort == "priority_desc":
+        df = df.sort_values(by=["priority_score", "_dt"], ascending=[False, False])
+    elif sort == "date_asc":
+        df = df.sort_values(by=["_dt", "Feedback_ID"], ascending=[True, True])
+    else:
+        df = df.sort_values(by=["_dt", "Feedback_ID"], ascending=[False, False])
+
+    total = int(len(df))
+    sliced = df.iloc[offset : offset + limit]
+
+    items: list[dict[str, Any]] = []
+    for row in sliced.to_dict(orient="records"):
+        items.append(
+            {
+                "feedback_id": str(row.get("Feedback_ID", "")),
+                "text": str(row.get("text", "")),
+                "clean_text": str(row.get("clean_text", "")),
+                "category": str(row.get("category", "")),
+                "type": str(row.get("type", "")),
+                "sentiment": str(row.get("sentiment", "")),
+                "sentiment_score": float(row.get("sentiment_score", 0.0) or 0.0),
+                "priority": str(row.get("priority_level", "low")),
+                "priority_score": float(row.get("priority_score", 0.0) or 0.0),
+                "department": str(row.get("Department", "General")),
+                "date_time": str(row.get("Date_Time", "")),
+                "date_display": _format_date_display(row.get("Date_Time", "")),
+                "issue_id": str(row.get("issue_id", "")),
+                "status": str(row.get("status", "open")),
+            }
+        )
+    return {"total": total, "items": items}
 
 
 def get_stats(
     processed_path: Path = PROCESSED_CSV_PATH,
     issues_path: Path = ISSUES_CSV_PATH,
 ) -> dict[str, Any]:
-    """Return aggregate counts by type, category, sentiment, and status."""
+    """Return aggregate counts, priority buckets, and sentiment percentages for dashboard screens."""
     processed_df, issues_df = load_stored_data(processed_path, issues_path)
 
     def _counts(df: pd.DataFrame, col: str) -> dict[str, int]:
@@ -611,13 +757,117 @@ def get_stats(
         vc = df[col].fillna("unknown").astype(str).value_counts()
         return {str(k): int(v) for k, v in vc.items()}
 
+    def _ordered_counts(df: pd.DataFrame, col: str, keys: tuple[str, ...]) -> dict[str, int]:
+        raw = _counts(df, col)
+        return {k: int(raw.get(k, 0)) for k in keys}
+
+    total_comments = int(len(processed_df))
+    by_sentiment = _ordered_counts(processed_df, "sentiment", VALID_SENTIMENTS)
+    by_priority = _ordered_counts(issues_df, "priority_level", VALID_PRIORITIES)
+    feedback_by_priority = _ordered_counts(processed_df, "priority_level", VALID_PRIORITIES)
+
+    sentiment_percentages: dict[str, float] = {}
+    sentiment_breakdown: list[dict[str, Any]] = []
+    for key in VALID_SENTIMENTS:
+        cnt = by_sentiment.get(key, 0)
+        pct = round((cnt / total_comments) * 100.0, 1) if total_comments > 0 else 0.0
+        sentiment_percentages[key] = pct
+        sentiment_breakdown.append(
+            {
+                "sentiment": key,
+                "count": cnt,
+                "percentage": pct,
+                "interpretation": SENTIMENT_INTERPRETATIONS[key],
+            }
+        )
+
     return {
-        "total_comments": int(len(processed_df)),
+        "total_comments": total_comments,
         "total_issues": int(len(issues_df)),
+        "high_priority_count": by_priority["high"],
+        "negative_feedback_count": by_sentiment["negative"],
         "by_type": _counts(processed_df, "type"),
         "by_category": _counts(processed_df, "category"),
-        "by_sentiment": _counts(processed_df, "sentiment"),
+        "by_sentiment": by_sentiment,
         "by_status": _counts(issues_df, "status"),
+        "by_priority": by_priority,
+        "feedback_by_priority": feedback_by_priority,
+        "sentiment_percentages": sentiment_percentages,
+        "sentiment_breakdown": sentiment_breakdown,
+    }
+
+
+def get_insights(
+    top_actions: int = 5,
+    processed_path: Path = PROCESSED_CSV_PATH,
+    issues_path: Path = ISSUES_CSV_PATH,
+) -> dict[str, Any]:
+    """Return pre-aggregated data for the AI Insights & Priority Center overview pages."""
+    processed_df, issues_df = load_stored_data(processed_path, issues_path)
+    stats = get_stats(processed_path=processed_path, issues_path=issues_path)
+    total_comments = stats["total_comments"]
+
+    # Common issues: category counts & share sorted descending
+    common_issues: list[dict[str, Any]] = []
+    for cat, cnt in sorted(stats["by_category"].items(), key=lambda kv: -kv[1]):
+        pct = round((cnt / total_comments) * 100.0, 1) if total_comments > 0 else 0.0
+        common_issues.append({"category": cat, "count": int(cnt), "percentage": pct})
+
+    # Complaint counts by priority
+    complaints_by_priority = {k: 0 for k in VALID_PRIORITIES}
+    if not processed_df.empty:
+        comp = processed_df[processed_df["type"].astype(str).str.lower() == "complaint"]
+        for k in VALID_PRIORITIES:
+            complaints_by_priority[k] = int(
+                (comp["priority_level"].astype(str).str.lower() == k).sum()
+            )
+
+    # Recommended actions: top open/in_progress issues ranked by priority (one per category first for diversity)
+    recommended_actions: list[dict[str, Any]] = []
+    if not issues_df.empty:
+        active = issues_df[issues_df["status"].astype(str).str.lower() != "resolved"].copy()
+        active["priority_score"] = pd.to_numeric(active["priority_score"], errors="coerce").fillna(0.0)
+        active = active.sort_values(by=["priority_score", "frequency"], ascending=[False, False])
+
+        seen_cats: set[str] = set()
+        ordered_rows: list[dict[str, Any]] = []
+        remainder: list[dict[str, Any]] = []
+        for row in active.to_dict(orient="records"):
+            cat = str(row.get("category", ""))
+            if cat not in seen_cats:
+                seen_cats.add(cat)
+                ordered_rows.append(row)
+            else:
+                remainder.append(row)
+        picked = (ordered_rows + remainder)[: max(1, top_actions)]
+
+        for idx, row in enumerate(picked, start=1):
+            cat = str(row.get("category", ""))
+            tmpl = get_template(cat)
+            recommended_actions.append(
+                {
+                    "rank": idx,
+                    "issue_id": str(row.get("issue_id", "")),
+                    "category": cat,
+                    "title": str(row.get("action_title") or tmpl["action_title"]),
+                    "description": str(row.get("suggested_action") or tmpl["action"]),
+                    "owner": str(row.get("owner") or tmpl["owner"]),
+                    "priority": str(row.get("priority_level", "low")),
+                    "priority_score": float(row.get("priority_score", 0.0)),
+                    "affected_comments": int(row.get("frequency", 0)),
+                    "status": str(row.get("status", "open")),
+                }
+            )
+
+    return {
+        "feedback_analysed": total_comments,
+        "negative_feedback": stats["negative_feedback_count"],
+        "high_priority_issues": stats["high_priority_count"],
+        "high_priority_feedback": stats["feedback_by_priority"]["high"],
+        "priority_summary": stats["by_priority"],
+        "complaints_by_priority": complaints_by_priority,
+        "common_issues": common_issues,
+        "recommended_actions": recommended_actions,
     }
 
 
